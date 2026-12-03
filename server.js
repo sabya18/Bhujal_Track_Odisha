@@ -10,8 +10,8 @@ app.set('trust proxy', 1);
 const PORT = process.env.PORT || 3000;
 
 app.use(cors());
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+app.use(express.json({ limit: '50mb' }));
+app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
 // --- Cookie Parser Helper ---
 function getCookie(req, name) {
@@ -181,8 +181,8 @@ async function initDB() {
           lonVal ? parseFloat(lonVal) : null,
           w.depth || '',
           w.parapet_height ? parseFloat(w.parapet_height) : 0.0,
-          w.msl || '',
-          w.rl || '',
+          (w.msl !== undefined && w.msl !== null && w.msl !== '') ? w.msl : null,
+          (w.rl !== undefined && w.rl !== null && w.rl !== '') ? w.rl : null,
           baselineRemarks
         ]);
         await pgPool.query(`UPDATE wells SET sl_no = $1, remarks = $2 WHERE well_number = $3;`, [slNoVal, baselineRemarks, w.well_number]);
@@ -743,7 +743,7 @@ app.post('/api/wells/update', async (req, res) => {
 
   try {
     // 1. Ensure well exists or update well master info in PostgreSQL if DB is available
-    if (usePostgres && pgPool) {
+    if (pgPool) {
       const wellExists = await pgPool.query(`SELECT well_number FROM wells WHERE well_number = $1`, [formattedWellNum]);
       if (wellExists.rows.length === 0) {
         // Insert new well
@@ -829,14 +829,15 @@ app.post('/api/wells/bulk-import', async (req, res) => {
     try {
       const date = rec.date || rec.visit_date || '';
       const bmp = rec.dtgwl_bmp !== undefined ? parseFloat(rec.dtgwl_bmp) : null;
-      const mbgl = rec.dtgwl_mbgl !== undefined ? parseFloat(rec.dtgwl_mbgl) : (bmp !== null && rec.parapet ? bmp - parseFloat(rec.parapet) : null);
-      const parapet = rec.parapet !== undefined ? parseFloat(rec.parapet) : 0.0;
+      const mbgl = rec.dtgwl_mbgl !== undefined ? parseFloat(rec.dtgwl_mbgl) : (bmp !== null && rec.parapet !== undefined ? bmp - parseFloat(rec.parapet) : null);
+      const hasParapet = rec.parapet !== undefined && rec.parapet !== null && rec.parapet !== '' && !isNaN(parseFloat(rec.parapet));
+      const parapet = hasParapet ? parseFloat(rec.parapet) : 0.0;
       const lat = rec.lat ? parseFloat(rec.lat) : null;
       const lon = rec.lon ? parseFloat(rec.lon) : null;
       const seasonKey = rec.season_key || inferSeasonKeyFromDate(date);
       const remarks = rec.remarks || 'Active';
 
-      if (usePostgres && pgPool) {
+      if (pgPool) {
         const wellExists = await pgPool.query(`SELECT well_number FROM wells WHERE well_number = $1`, [well_number]);
         if (wellExists.rows.length === 0) {
           await pgPool.query(
@@ -854,6 +855,12 @@ app.post('/api/wells/bulk-import', async (req, res) => {
               lon ? lon.toString() : '',
               parapet
             ]
+          );
+        } else if (hasParapet) {
+          // Update parapet_height for existing wells when provided in bulk upload/ingestion
+          await pgPool.query(
+            `UPDATE wells SET parapet_height = $1 WHERE well_number = $2`,
+            [parapet, well_number]
           );
         }
 

@@ -2674,9 +2674,12 @@ function setupModalEventListeners() {
       if (!isStandaloneMode && navigator.onLine) {
         setConnectionStatus('loading', 'Syncing visit...');
         try {
+          const token = sessionStorage.getItem('gwd_session_token');
+          const authHeaders = { 'Content-Type': 'application/json' };
+          if (token) authHeaders['Authorization'] = `Bearer ${token}`;
           const updateRes = await fetch('api/wells/update', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: authHeaders,
             body: JSON.stringify({
               well_number: targetWellNumber,
               district: targetDistrict,
@@ -3060,7 +3063,8 @@ function setupFieldBookImportModalListeners() {
             const location = row['Location of Observation wells'] || row['Location'] || row['Station_Name'] || '';
             const well_type = row['Well Type'] || row['Well_Type'] || 'DW';
             const date = row['Dt_SiteVisit'] || row['Reading_Date'] || row['Date'] || '';
-            const parapet = parseFloat(row['Height of Parapet in mtr'] || row['Parapet'] || 0.45);
+            const parsedParapet = extractParapetFromRow(row);
+            const parapet = parsedParapet !== undefined ? parsedParapet : undefined;
             const bmp = parseFloat(row['DTGWL [bmp]'] || row['DTGWL bmp'] || '');
             const mbgl = parseFloat(row['DTGWL [mbgl]'] || row['DTGWL mbgl'] || '');
             const lat = parseFloat(row['Lat'] || row['Latitude'] || '');
@@ -3106,16 +3110,19 @@ function setupFieldBookImportModalListeners() {
 
       try {
         if (!isStandaloneMode && navigator.onLine) {
+          const token = sessionStorage.getItem('gwd_session_token');
+          const authHeaders = { 'Content-Type': 'application/json' };
+          if (token) authHeaders['Authorization'] = `Bearer ${token}`;
           const res = await fetch('api/wells/bulk-import', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: authHeaders,
             body: JSON.stringify({ records: parsedFieldBookRecords })
           });
           const result = await res.json();
-          if (result.success) {
-            showToast(`Successfully imported ${result.imported} station water level records!`);
+          if (res.ok && result.success && result.imported > 0) {
+            showToast(`Successfully imported ${result.imported} station water level records to server!`);
           } else {
-            showToast(`Bulk import finished with errors.`, 'warning');
+            showToast(`Bulk import failed on server (${result.failed || 0} errors).`, 'warning');
           }
         } else {
           showToast(`Offline mode: ${parsedFieldBookRecords.length} records updated locally.`);
@@ -3137,6 +3144,37 @@ function setupFieldBookImportModalListeners() {
 // --- Season-Wise Water Level Ingestion Feature ---
 let parsedSeasonRecords = [];
 let activeIngestMode = 'file'; // 'file' or 'grid'
+
+function extractParapetFromRow(row) {
+  if (!row || typeof row !== 'object') return undefined;
+  const exactKeys = [
+    'Height of Parapet in mtr',
+    'Height of Parapet',
+    'Parapet Height (m)',
+    'Parapet Height',
+    'PARAPET (M)',
+    'Parapet (m)',
+    'Parapet',
+    'parapet_height',
+    'parapet'
+  ];
+  for (const k of exactKeys) {
+    if (row[k] !== undefined && row[k] !== null && String(row[k]).trim() !== '') {
+      const parsed = parseFloat(row[k]);
+      if (!isNaN(parsed)) return parsed;
+    }
+  }
+  for (const key of Object.keys(row)) {
+    if (key.toLowerCase().includes('parapet')) {
+      const val = row[key];
+      if (val !== undefined && val !== null && String(val).trim() !== '') {
+        const parsed = parseFloat(val);
+        if (!isNaN(parsed)) return parsed;
+      }
+    }
+  }
+  return undefined;
+}
 
 function getSeasonCode(seasonName) {
   if (!seasonName) return 'PreMon';
@@ -3326,7 +3364,12 @@ function initSeasonIngestionModal() {
 
             if (!well_number) return;
 
-            const parapet = parseFloat(row['Height of Parapet in mtr'] || row['Parapet'] || row['parapet_height'] || 0.45);
+            const parsedParapet = extractParapetFromRow(row);
+            const existingWell = wellsData.find(w => (w.well_number || '').toUpperCase() === well_number);
+            const fallbackParapet = (existingWell && existingWell.parapet_height !== undefined && existingWell.parapet_height !== null)
+              ? parseFloat(existingWell.parapet_height)
+              : 0.45;
+            const parapet = parsedParapet !== undefined ? parsedParapet : fallbackParapet;
             let mbgl = parseFloat(row['DTGWL [mbgl]'] || row['DTGWL mbgl'] || row['mbgl'] || row['Water Level'] || row['Water_Level'] || row['Level']);
             const bmp = parseFloat(row['DTGWL [bmp]'] || row['DTGWL bmp'] || row['bmp']);
             
@@ -3344,7 +3387,7 @@ function initSeasonIngestionModal() {
                 well_number,
                 dtgwl_mbgl: Number(mbgl.toFixed(2)),
                 dtgwl_bmp: !isNaN(bmp) ? Number(bmp.toFixed(2)) : Number((mbgl + parapet).toFixed(2)),
-                parapet,
+                parapet: parsedParapet !== undefined ? parsedParapet : undefined,
                 date,
                 remarks,
                 district,
@@ -3594,6 +3637,9 @@ async function executeSeasonIngestion() {
       if (!well.history) well.history = {};
       well.history[seasonKey] = r.dtgwl_mbgl;
 
+      if (r.parapet !== undefined && r.parapet !== null && !isNaN(parseFloat(r.parapet))) {
+        well.parapet_height = parseFloat(r.parapet);
+      }
       well.dtgwl_mbgl = r.dtgwl_mbgl;
       well.dtgwl_bmp = r.dtgwl_bmp;
       well.date = r.date || defaultDate;
@@ -3608,6 +3654,7 @@ async function executeSeasonIngestion() {
   }
 
   // 3. Sync to central PostgreSQL backend if online
+  let serverSyncedCount = 0;
   if (!isStandaloneMode && navigator.onLine) {
     try {
       const payloadRecords = recordsToIngest.map(r => ({
@@ -3620,13 +3667,30 @@ async function executeSeasonIngestion() {
         remarks: r.remarks || 'Active'
       }));
 
-      await fetch('api/wells/bulk-import', {
+      const token = sessionStorage.getItem('gwd_session_token');
+      const authHeaders = { 'Content-Type': 'application/json' };
+      if (token) authHeaders['Authorization'] = `Bearer ${token}`;
+
+      const syncRes = await fetch('api/wells/bulk-import', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders,
         body: JSON.stringify({ records: payloadRecords })
       });
+
+      if (!syncRes.ok) {
+        const errText = await syncRes.text();
+        console.error("Backend sync HTTP error:", syncRes.status, errText);
+        showToast(`Saved locally, but server sync failed (HTTP ${syncRes.status}). Other devices will not see this until synced.`, 'error');
+      } else {
+        const syncData = await syncRes.json();
+        serverSyncedCount = syncData.imported || 0;
+        if (serverSyncedCount === 0 && payloadRecords.length > 0) {
+          showToast(`Saved locally, but 0 records reached PostgreSQL (${syncData.failed || 0} failed).`, 'warning');
+        }
+      }
     } catch (err) {
       console.warn("Backend sync notice (saved in local memory):", err);
+      showToast("Saved locally, but could not reach server database.", 'warning');
     }
   }
 
