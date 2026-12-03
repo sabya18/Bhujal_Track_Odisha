@@ -707,12 +707,35 @@ app.post('/api/wells/reload', async (req, res) => {
 // Helper: Infer season code based on Date of visit
 function inferSeasonKeyFromDate(dateStr) {
   if (!dateStr) return "2026_PreMon";
-  const parts = dateStr.split('.');
-  if (parts.length !== 3) return "2026_PreMon";
-  
-  const month = parseInt(parts[1], 10);
-  const year = parts[2];
-  
+  const raw = String(dateStr).trim();
+  let month = NaN;
+  let year = NaN;
+
+  // Handle Excel serial date (e.g. 46337)
+  if (/^\d{5}$/.test(raw)) {
+    const serial = parseInt(raw, 10);
+    const jsDate = new Date(Math.round((serial - 25569) * 86400 * 1000));
+    if (!isNaN(jsDate.getTime())) {
+      month = jsDate.getUTCMonth() + 1;
+      year = jsDate.getUTCFullYear();
+    }
+  } else {
+    const parts = raw.split(/[.\-\/]/);
+    if (parts.length === 3) {
+      if (parts[0].length === 4) {
+        // YYYY-MM-DD
+        year = parseInt(parts[0], 10);
+        month = parseInt(parts[1], 10);
+      } else {
+        // DD-MM-YYYY / DD.MM.YYYY / DD/MM/YYYY
+        month = parseInt(parts[1], 10);
+        year = parseInt(parts[2], 10);
+      }
+    }
+  }
+
+  if (isNaN(month) || isNaN(year)) return "2026_PreMon";
+
   let season = "PreMon";
   if (month === 12 || month === 1 || month === 2) {
     season = "Winter";
@@ -723,7 +746,7 @@ function inferSeasonKeyFromDate(dateStr) {
   } else if (month >= 10 && month <= 11) {
     season = "PostMon";
   }
-  
+
   return `${year}_${season}`;
 }
 
