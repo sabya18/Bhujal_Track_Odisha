@@ -3655,6 +3655,7 @@ async function executeSeasonIngestion() {
 
   // 3. Sync to central PostgreSQL backend if online
   let serverSyncedCount = 0;
+  let syncErrorMsg = null;
   if (!isStandaloneMode && navigator.onLine) {
     try {
       const payloadRecords = recordsToIngest.map(r => ({
@@ -3680,18 +3681,20 @@ async function executeSeasonIngestion() {
       if (!syncRes.ok) {
         const errText = await syncRes.text();
         console.error("Backend sync HTTP error:", syncRes.status, errText);
-        showToast(`Saved locally, but server sync failed (HTTP ${syncRes.status}). Other devices will not see this until synced.`, 'error');
+        syncErrorMsg = `Server sync failed (HTTP ${syncRes.status}). Saved locally only.`;
       } else {
         const syncData = await syncRes.json();
         serverSyncedCount = syncData.imported || 0;
         if (serverSyncedCount === 0 && payloadRecords.length > 0) {
-          showToast(`Saved locally, but 0 records reached PostgreSQL (${syncData.failed || 0} failed).`, 'warning');
+          syncErrorMsg = `0 of ${payloadRecords.length} records saved to Server DB (${syncData.failed || 0} failed).`;
         }
       }
     } catch (err) {
       console.warn("Backend sync notice (saved in local memory):", err);
-      showToast("Saved locally, but could not reach server database.", 'warning');
+      syncErrorMsg = `Could not reach server database: ${err.message}`;
     }
+  } else {
+    syncErrorMsg = isStandaloneMode ? 'Running in offline/file mode.' : 'Browser appears offline.';
   }
 
   // 4. Automatically switch global season & year to the ingested season
@@ -3716,7 +3719,11 @@ async function executeSeasonIngestion() {
   btnConfirm.disabled = false;
   btnConfirm.innerHTML = '<span>⚡ Ingest & Reflect Across Portal</span>';
 
-  showToast(`🎉 Ingested ${recordsToIngest.length} water levels for ${sea} ${yr}! Dashboard, Map & Trends updated.`, 'success');
+  if (syncErrorMsg) {
+    showToast(`⚠️ Local only: ${syncErrorMsg}`, 'error');
+  } else {
+    showToast(`🎉 Synced ${serverSyncedCount} / ${recordsToIngest.length} records to Server DB for ${sea} ${yr}!`, 'success');
+  }
 }
 
 

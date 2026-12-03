@@ -265,8 +265,26 @@ function authMiddleware(req, res, next) {
 
 // --- Route Protection Configuration ---
 // Render & System Health Check Probe Endpoint
-app.get('/health', (req, res) => {
-  res.status(200).json({ status: 'ok', timestamp: new Date().toISOString() });
+app.get('/health', async (req, res) => {
+  let wellsCount = null;
+  let visitsCount = null;
+  let queryErr = null;
+  try {
+    const wRes = await pgPool.query('SELECT COUNT(*) FROM wells');
+    const vRes = await pgPool.query('SELECT COUNT(*) FROM visits');
+    wellsCount = parseInt(wRes.rows[0].count, 10);
+    visitsCount = parseInt(vRes.rows[0].count, 10);
+  } catch (e) {
+    queryErr = e.message;
+  }
+  res.status(200).json({
+    status: 'ok',
+    dbLoaded: isLoaded,
+    dbError: loadError || queryErr,
+    wellsCount,
+    visitsCount,
+    timestamp: new Date().toISOString()
+  });
 });
 
 // Serve login page and static baseline resources publicly
