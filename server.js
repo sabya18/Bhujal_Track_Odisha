@@ -859,53 +859,62 @@ app.post('/api/wells/bulk-import', async (req, res) => {
 
   let successCount = 0;
   let errorCount = 0;
+  const client = await pgPool.connect();
+  const seenWells = new Set();
 
-  for (const rec of records) {
-    const well_number = (rec.well_id || rec.well_number || rec.station_code || '').trim().toUpperCase();
-    if (!well_number) {
-      errorCount++;
-      continue;
-    }
+  try {
+    await client.query('BEGIN');
 
-    try {
-      const date = rec.date || rec.visit_date || '';
-      const bmp = rec.dtgwl_bmp !== undefined ? parseFloat(rec.dtgwl_bmp) : null;
-      const mbgl = rec.dtgwl_mbgl !== undefined ? parseFloat(rec.dtgwl_mbgl) : (bmp !== null && rec.parapet !== undefined ? bmp - parseFloat(rec.parapet) : null);
-      const hasParapet = rec.parapet !== undefined && rec.parapet !== null && rec.parapet !== '' && !isNaN(parseFloat(rec.parapet));
-      const parapet = hasParapet ? parseFloat(rec.parapet) : 0.0;
-      const lat = rec.lat ? parseFloat(rec.lat) : null;
-      const lon = rec.lon ? parseFloat(rec.lon) : null;
-      const seasonKey = rec.season_key || inferSeasonKeyFromDate(date);
-      const remarks = rec.remarks || 'Active';
+    for (const rec of records) {
+      const well_number = (rec.well_id || rec.well_number || rec.station_code || '').trim().toUpperCase();
+      if (!well_number) {
+        errorCount++;
+        continue;
+      }
 
-      if (pgPool) {
-        const wellExists = await pgPool.query(`SELECT well_number FROM wells WHERE well_number = $1`, [well_number]);
-        if (wellExists.rows.length === 0) {
-          await pgPool.query(
-            `INSERT INTO wells (well_number, district, block, location, well_type, lat, lon, lat_raw, lon_raw, parapet_height)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-            [
-              well_number,
-              rec.district || 'ALL',
-              rec.block || 'ALL',
-              rec.location || well_number,
-              rec.well_type || 'DW',
-              lat,
-              lon,
-              lat ? lat.toString() : '',
-              lon ? lon.toString() : '',
-              parapet
-            ]
-          );
-        } else if (hasParapet) {
-          // Update parapet_height for existing wells when provided in bulk upload/ingestion
-          await pgPool.query(
-            `UPDATE wells SET parapet_height = $1 WHERE well_number = $2`,
-            [parapet, well_number]
-          );
+      try {
+        const date = rec.date || rec.visit_date || '';
+        const bmp = (rec.dtgwl_bmp !== undefined && rec.dtgwl_bmp !== null && rec.dtgwl_bmp !== '' && !isNaN(parseFloat(rec.dtgwl_bmp))) ? parseFloat(rec.dtgwl_bmp) : null;
+        const mbgl = (rec.dtgwl_mbgl !== undefined && rec.dtgwl_mbgl !== null && rec.dtgwl_mbgl !== '' && !isNaN(parseFloat(rec.dtgwl_mbgl)))
+          ? parseFloat(rec.dtgwl_mbgl)
+          : (bmp !== null && rec.parapet !== undefined ? bmp - parseFloat(rec.parapet) : null);
+        const hasParapet = rec.parapet !== undefined && rec.parapet !== null && rec.parapet !== '' && !isNaN(parseFloat(rec.parapet));
+        const parapet = hasParapet ? parseFloat(rec.parapet) : 0.0;
+        const lat = rec.lat ? parseFloat(rec.lat) : null;
+        const lon = rec.lon ? parseFloat(rec.lon) : null;
+        const seasonKey = rec.season_key || inferSeasonKeyFromDate(date);
+        const remarks = rec.remarks || 'Active';
+
+        if (!seenWells.has(well_number)) {
+          seenWells.add(well_number);
+          const wellExists = await client.query(`SELECT well_number FROM wells WHERE well_number = $1`, [well_number]);
+          if (wellExists.rows.length === 0) {
+            await client.query(
+              `INSERT INTO wells (well_number, district, block, location, well_type, lat, lon, lat_raw, lon_raw, parapet_height)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+              [
+                well_number,
+                rec.district || 'ALL',
+                rec.block || 'ALL',
+                rec.location || well_number,
+                rec.well_type || 'DW',
+                lat,
+                lon,
+                lat ? lat.toString() : '',
+                lon ? lon.toString() : '',
+                parapet
+              ]
+            );
+          } else if (hasParapet) {
+            // Update parapet_height for existing wells when provided in bulk upload/ingestion
+            await client.query(
+              `UPDATE wells SET parapet_height = $1 WHERE well_number = $2`,
+              [parapet, well_number]
+            );
+          }
         }
 
-        await pgPool.query(
+        await client.query(
           `INSERT INTO visits (well_number, season_key, date, dtgwl_bmp, dtgwl_mbgl, remarks)
            VALUES ($1, $2, $3, $4, $5, $6)
            ON CONFLICT (well_number, season_key) DO UPDATE
@@ -915,12 +924,20 @@ app.post('/api/wells/bulk-import', async (req, res) => {
                remarks = EXCLUDED.remarks;`,
           [well_number, seasonKey, date, bmp, mbgl, remarks]
         );
+        successCount++;
+      } catch (err) {
+        console.error(`Error processing bulk record for ${well_number}:`, err);
+        errorCount++;
       }
-      successCount++;
-    } catch (err) {
-      console.error(`Error processing bulk record for ${well_number}:`, err);
-      errorCount++;
     }
+
+    await client.query('COMMIT');
+  } catch (txErr) {
+    await client.query('ROLLBACK');
+    console.error("Bulk import transaction error:", txErr);
+    return res.status(500).json({ error: txErr.message });
+  } finally {
+    client.release();
   }
 
   res.json({ success: true, imported: successCount, failed: errorCount });

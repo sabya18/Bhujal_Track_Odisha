@@ -3176,6 +3176,51 @@ function extractParapetFromRow(row) {
   return undefined;
 }
 
+function parseWTTOSeasonColumnName(colName) {
+  if (!colName) return null;
+  const cleaned = String(colName).trim().replace(/\s+/g, '');
+  const match = cleaned.match(/^(\d{4})[_-](Winter|PreMon|Pre-?Monsoon|MidMon|Mid-?Monsoon|PostMon|Post-?Monsoon)$/i);
+  if (!match) return null;
+
+  const year = match[1];
+  const rawSeason = match[2].toLowerCase();
+  let code = 'PreMon';
+  let seasonName = 'Pre-Monsoon';
+  let defaultDate = `15/05/${year}`;
+  let order = 1;
+
+  if (rawSeason.includes('winter')) {
+    code = 'Winter';
+    seasonName = 'Winter';
+    defaultDate = `15/01/${year}`;
+    order = 0;
+  } else if (rawSeason.includes('pre')) {
+    code = 'PreMon';
+    seasonName = 'Pre-Monsoon';
+    defaultDate = `15/05/${year}`;
+    order = 1;
+  } else if (rawSeason.includes('mid')) {
+    code = 'MidMon';
+    seasonName = 'Mid-Monsoon';
+    defaultDate = `15/09/${year}`;
+    order = 2;
+  } else if (rawSeason.includes('post')) {
+    code = 'PostMon';
+    seasonName = 'Post-Monsoon';
+    defaultDate = `15/11/${year}`;
+    order = 3;
+  }
+
+  return {
+    seasonKey: `${year}_${code}`,
+    year,
+    code,
+    seasonName,
+    defaultDate,
+    sortRank: parseInt(year, 10) * 10 + order
+  };
+}
+
 function getSeasonCode(seasonName) {
   if (!seasonName) return 'PreMon';
   if (seasonName.includes('Pre')) return 'PreMon';
@@ -3352,69 +3397,149 @@ function initSeasonIngestionModal() {
         try {
           const data = new Uint8Array(evt.target.result);
           const workbook = XLSX.read(data, { type: 'array' });
-          const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
-          const rawRows = XLSX.utils.sheet_to_json(firstSheet);
 
           parsedSeasonRecords = [];
-          rawRows.forEach((row, idx) => {
-            const well_number = (
-              row['Well Number'] || row['Well_Number'] || row['Station_Code'] || 
-              row['Well ID'] || row['Station Code'] || row['Well No'] || row['well_number'] || ''
-            ).toString().trim().toUpperCase();
+          let totalRawRows = 0;
+          let isMultiSeasonMatrix = false;
+          const detectedSeasonsMap = new Map();
+          const uniqueStationsSet = new Set();
 
-            if (!well_number) return;
+          workbook.SheetNames.forEach(sheetName => {
+            const sheet = workbook.Sheets[sheetName];
+            const rawRows = XLSX.utils.sheet_to_json(sheet, { defval: '' });
+            if (!rawRows || rawRows.length === 0) return;
+            totalRawRows += rawRows.length;
 
-            const parsedParapet = extractParapetFromRow(row);
-            const existingWell = wellsData.find(w => (w.well_number || '').toUpperCase() === well_number);
-            const fallbackParapet = (existingWell && existingWell.parapet_height !== undefined && existingWell.parapet_height !== null)
-              ? parseFloat(existingWell.parapet_height)
-              : 0.45;
-            const parapet = parsedParapet !== undefined ? parsedParapet : fallbackParapet;
-            let mbgl = parseFloat(row['DTGWL [mbgl]'] || row['DTGWL mbgl'] || row['mbgl'] || row['Water Level'] || row['Water_Level'] || row['Level']);
-            const bmp = parseFloat(row['DTGWL [bmp]'] || row['DTGWL bmp'] || row['bmp']);
-            
-            if (isNaN(mbgl) && !isNaN(bmp)) {
-              mbgl = bmp - parapet;
-            }
+            // Detect WTTO multi-season columns in this sheet (e.g., 1997_Winter ... 2021_ PostMon ... 2026_MidMon)
+            const wttoSeasonCols = [];
+            const headerKeys = Object.keys(rawRows[0] || {});
+            headerKeys.forEach(col => {
+              const info = parseWTTOSeasonColumnName(col);
+              if (info) wttoSeasonCols.push({ rawCol: col, ...info });
+            });
 
-            const date = row['Dt_SiteVisit'] || row['Date'] || row['Reading_Date'] || row['date'] || defaultDate;
-            const remarks = row['Remarks'] || row['Status'] || 'Active';
-            const district = row['District'] || row['district'] || '';
-            const block = row['BLOCK'] || row['Block'] || row['block'] || '';
+            if (wttoSeasonCols.length > 0) {
+              isMultiSeasonMatrix = true;
+              rawRows.forEach(row => {
+                const well_number = (
+                  row['Well ID'] || row['Well Number'] || row['Well_Number'] || row['Station_Code'] ||
+                  row['Station Code'] || row['Well No'] || row['well_number'] || ''
+                ).toString().trim().toUpperCase();
+                if (!well_number) return;
 
-            if (!isNaN(mbgl)) {
-              parsedSeasonRecords.push({
-                well_number,
-                dtgwl_mbgl: Number(mbgl.toFixed(2)),
-                dtgwl_bmp: !isNaN(bmp) ? Number(bmp.toFixed(2)) : Number((mbgl + parapet).toFixed(2)),
-                parapet: parsedParapet !== undefined ? parsedParapet : undefined,
-                date,
-                remarks,
-                district,
-                block
+                uniqueStationsSet.add(well_number);
+                const parsedParapet = extractParapetFromRow(row);
+                const existingWell = wellsData.find(w => (w.well_number || '').toUpperCase() === well_number);
+                const fallbackParapet = (existingWell && existingWell.parapet_height !== undefined && existingWell.parapet_height !== null)
+                  ? parseFloat(existingWell.parapet_height)
+                  : 0.45;
+                const parapet = parsedParapet !== undefined ? parsedParapet : fallbackParapet;
+                const remarks = (row['Present Well Status'] || row['Remarks'] || row['Status'] || 'Active').toString().trim() || 'Active';
+                const district = (row['District'] || row['district'] || sheetName || '').toString().trim();
+                const block = (row['BLOCK'] || row['Block'] || row['block'] || '').toString().trim();
+                const location = (row['Location of Observation wells'] || row['Location'] || '').toString().trim();
+                const well_type = (row['Well Type'] || row['Well_Type'] || 'DW').toString().trim();
+
+                wttoSeasonCols.forEach(sc => {
+                  const rawVal = row[sc.rawCol];
+                  if (rawVal === '' || rawVal === null || rawVal === undefined) return;
+                  const mbgl = parseFloat(rawVal);
+                  if (isNaN(mbgl)) return;
+
+                  detectedSeasonsMap.set(sc.seasonKey, sc);
+                  parsedSeasonRecords.push({
+                    well_number,
+                    season_key: sc.seasonKey,
+                    season_name: sc.seasonName,
+                    season_year: sc.year,
+                    sort_rank: sc.sortRank,
+                    dtgwl_mbgl: Number(mbgl.toFixed(2)),
+                    dtgwl_bmp: Number((mbgl + parapet).toFixed(2)),
+                    parapet: parsedParapet !== undefined ? parsedParapet : undefined,
+                    date: sc.defaultDate,
+                    remarks,
+                    district,
+                    block,
+                    location,
+                    well_type
+                  });
+                });
+              });
+            } else {
+              // Standard single-season spreadsheet
+              rawRows.forEach(row => {
+                const well_number = (
+                  row['Well Number'] || row['Well_Number'] || row['Station_Code'] ||
+                  row['Well ID'] || row['Station Code'] || row['Well No'] || row['well_number'] || ''
+                ).toString().trim().toUpperCase();
+
+                if (!well_number) return;
+
+                const parsedParapet = extractParapetFromRow(row);
+                const existingWell = wellsData.find(w => (w.well_number || '').toUpperCase() === well_number);
+                const fallbackParapet = (existingWell && existingWell.parapet_height !== undefined && existingWell.parapet_height !== null)
+                  ? parseFloat(existingWell.parapet_height)
+                  : 0.45;
+                const parapet = parsedParapet !== undefined ? parsedParapet : fallbackParapet;
+                let mbgl = parseFloat(row['DTGWL [mbgl]'] || row['DTGWL mbgl'] || row['mbgl'] || row['Water Level'] || row['Water_Level'] || row['Level']);
+                const bmp = parseFloat(row['DTGWL [bmp]'] || row['DTGWL bmp'] || row['bmp']);
+
+                if (isNaN(mbgl) && !isNaN(bmp)) {
+                  mbgl = bmp - parapet;
+                }
+
+                const date = row['Dt_SiteVisit'] || row['Date'] || row['Reading_Date'] || row['date'] || defaultDate;
+                const remarks = row['Remarks'] || row['Present Well Status'] || row['Status'] || 'Active';
+                const district = row['District'] || row['district'] || '';
+                const block = row['BLOCK'] || row['Block'] || row['block'] || '';
+
+                if (!isNaN(mbgl)) {
+                  uniqueStationsSet.add(well_number);
+                  parsedSeasonRecords.push({
+                    well_number,
+                    dtgwl_mbgl: Number(mbgl.toFixed(2)),
+                    dtgwl_bmp: !isNaN(bmp) ? Number(bmp.toFixed(2)) : Number((mbgl + parapet).toFixed(2)),
+                    parapet: parsedParapet !== undefined ? parsedParapet : undefined,
+                    date,
+                    remarks,
+                    district,
+                    block
+                  });
+                }
               });
             }
           });
 
           // Show parse summary & preview table
           const summaryCard = document.getElementById('ingest-file-summary');
+          const statusLbl = document.getElementById('lbl-ingest-file-status');
           const statLbl = document.getElementById('lbl-ingest-records-stat');
           const previewTbody = document.getElementById('ingest-preview-tbody');
           const feedbackLbl = document.getElementById('lbl-ingest-feedback');
 
           if (summaryCard) summaryCard.style.display = 'block';
-          if (statLbl) statLbl.textContent = `${parsedSeasonRecords.length} / ${rawRows.length} Valid Station Records`;
-          if (feedbackLbl) feedbackLbl.textContent = `Ready: ${parsedSeasonRecords.length} water levels parsed. Click button below to ingest.`;
+          if (isMultiSeasonMatrix) {
+            const seasonCount = detectedSeasonsMap.size;
+            if (statusLbl) statusLbl.textContent = `Multi-Season WTTO Matrix Ready (${uniqueStationsSet.size} Stations × ${seasonCount} Seasons)`;
+            if (statLbl) statLbl.textContent = `${parsedSeasonRecords.length.toLocaleString()} Total Readings Parsed`;
+            if (feedbackLbl) feedbackLbl.textContent = `Ready: ${parsedSeasonRecords.length.toLocaleString()} water levels across ${seasonCount} seasons. Click below to ingest all at once.`;
+          } else {
+            if (statusLbl) statusLbl.textContent = `Spreadsheet Ready for Ingestion`;
+            if (statLbl) statLbl.textContent = `${parsedSeasonRecords.length} / ${totalRawRows} Valid Station Records`;
+            if (feedbackLbl) feedbackLbl.textContent = `Ready: ${parsedSeasonRecords.length} water levels parsed. Click button below to ingest.`;
+          }
 
           if (previewTbody) {
-            const previewRows = parsedSeasonRecords.slice(0, 10);
+            const previewRows = isMultiSeasonMatrix
+              ? parsedSeasonRecords.slice(-10).reverse()
+              : parsedSeasonRecords.slice(0, 10);
             previewTbody.innerHTML = previewRows.map(r => `
               <tr style="border-bottom: 1px solid rgba(255,255,255,0.05);">
                 <td style="padding: 6px 10px; font-weight: 700; color: #38bdf8;">${r.well_number}</td>
                 <td style="padding: 6px 10px;">${r.district || '-'}</td>
                 <td style="padding: 6px 10px;">${r.block || '-'}</td>
                 <td style="padding: 6px 10px; text-align: right; font-weight: 700; color: #34d399;">${r.dtgwl_mbgl} m</td>
-                <td style="padding: 6px 10px; text-align: center; color: var(--text-muted);">${r.date}</td>
+                <td style="padding: 6px 10px; text-align: center; color: var(--text-muted);">${r.season_key ? `${r.season_key} (${r.date})` : r.date}</td>
               </tr>
             `).join('');
           }
@@ -3617,15 +3742,27 @@ async function executeSeasonIngestion() {
   btnConfirm.disabled = true;
   btnConfirm.innerHTML = '<span>⚡ Ingesting & Updating Portal...</span>';
 
-  // 1. Ingest into in-memory visitsHistory
+  // 1. Ingest into in-memory visitsHistory (supports both single-season & multi-season WTTO matrix)
+  let latestSortRank = -1;
+  let targetDisplaySeason = sea;
+  let targetDisplayYear = yr;
+  const wellLatestRank = {};
+
   recordsToIngest.forEach(r => {
     const wNum = (r.well_number || '').trim().toUpperCase();
     if (!wNum) return;
 
+    const recSeasonKey = r.season_key || seasonKey;
+    if (r.sort_rank !== undefined && r.sort_rank > latestSortRank) {
+      latestSortRank = r.sort_rank;
+      targetDisplaySeason = r.season_name || sea;
+      targetDisplayYear = r.season_year || yr;
+    }
+
     if (!visitsHistory[wNum]) {
       visitsHistory[wNum] = {};
     }
-    visitsHistory[wNum][seasonKey] = {
+    visitsHistory[wNum][recSeasonKey] = {
       value: r.dtgwl_mbgl,
       date: r.date || defaultDate,
       remarks: r.remarks || 'Active'
@@ -3635,14 +3772,18 @@ async function executeSeasonIngestion() {
     const well = wellsData.find(w => (w.well_number || '').toUpperCase() === wNum);
     if (well) {
       if (!well.history) well.history = {};
-      well.history[seasonKey] = r.dtgwl_mbgl;
+      well.history[recSeasonKey] = r.dtgwl_mbgl;
 
       if (r.parapet !== undefined && r.parapet !== null && !isNaN(parseFloat(r.parapet))) {
         well.parapet_height = parseFloat(r.parapet);
       }
-      well.dtgwl_mbgl = r.dtgwl_mbgl;
-      well.dtgwl_bmp = r.dtgwl_bmp;
-      well.date = r.date || defaultDate;
+      const rank = r.sort_rank !== undefined ? r.sort_rank : 0;
+      if (wellLatestRank[wNum] === undefined || rank >= wellLatestRank[wNum]) {
+        wellLatestRank[wNum] = rank;
+        well.dtgwl_mbgl = r.dtgwl_mbgl;
+        well.dtgwl_bmp = r.dtgwl_bmp;
+        well.date = r.date || defaultDate;
+      }
     }
   });
 
@@ -3653,41 +3794,57 @@ async function executeSeasonIngestion() {
     console.warn("Could not save to localStorage:", e);
   }
 
-  // 3. Sync to central PostgreSQL backend if online
+  // 3. Sync to central PostgreSQL backend in batches of 500 if online
   let serverSyncedCount = 0;
   let syncErrorMsg = null;
   if (!isStandaloneMode && navigator.onLine) {
     try {
       const payloadRecords = recordsToIngest.map(r => ({
         well_number: r.well_number,
-        season_key: seasonKey,
+        season_key: r.season_key || seasonKey,
         dtgwl_mbgl: r.dtgwl_mbgl,
         dtgwl_bmp: r.dtgwl_bmp,
         parapet: r.parapet,
         date: r.date || defaultDate,
-        remarks: r.remarks || 'Active'
+        remarks: r.remarks || 'Active',
+        district: r.district || undefined,
+        block: r.block || undefined,
+        location: r.location || undefined,
+        well_type: r.well_type || undefined
       }));
 
       const token = sessionStorage.getItem('gwd_session_token');
       const authHeaders = { 'Content-Type': 'application/json' };
       if (token) authHeaders['Authorization'] = `Bearer ${token}`;
 
-      const syncRes = await fetch('api/wells/bulk-import', {
-        method: 'POST',
-        headers: authHeaders,
-        body: JSON.stringify({ records: payloadRecords })
-      });
+      const BATCH_SIZE = 500;
+      const totalBatches = Math.ceil(payloadRecords.length / BATCH_SIZE);
+      let totalFailed = 0;
 
-      if (!syncRes.ok) {
-        const errText = await syncRes.text();
-        console.error("Backend sync HTTP error:", syncRes.status, errText);
-        syncErrorMsg = `Server sync failed (HTTP ${syncRes.status}). Saved locally only.`;
-      } else {
-        const syncData = await syncRes.json();
-        serverSyncedCount = syncData.imported || 0;
-        if (serverSyncedCount === 0 && payloadRecords.length > 0) {
-          syncErrorMsg = `0 of ${payloadRecords.length} records saved to Server DB (${syncData.failed || 0} failed).`;
+      for (let i = 0; i < totalBatches; i++) {
+        if (totalBatches > 1) {
+          btnConfirm.innerHTML = `<span>⚡ Syncing Batch ${i + 1} / ${totalBatches} to Server...</span>`;
         }
+        const batch = payloadRecords.slice(i * BATCH_SIZE, (i + 1) * BATCH_SIZE);
+        const syncRes = await fetch('api/wells/bulk-import', {
+          method: 'POST',
+          headers: authHeaders,
+          body: JSON.stringify({ records: batch })
+        });
+
+        if (!syncRes.ok) {
+          const errText = await syncRes.text();
+          console.error("Backend sync HTTP error:", syncRes.status, errText);
+          syncErrorMsg = `Server sync failed on batch ${i + 1} (HTTP ${syncRes.status}). Saved locally only.`;
+          break;
+        }
+        const syncData = await syncRes.json();
+        serverSyncedCount += syncData.imported || 0;
+        totalFailed += syncData.failed || 0;
+      }
+
+      if (!syncErrorMsg && serverSyncedCount === 0 && payloadRecords.length > 0) {
+        syncErrorMsg = `0 of ${payloadRecords.length} records saved to Server DB (${totalFailed} failed).`;
       }
     } catch (err) {
       console.warn("Backend sync notice (saved in local memory):", err);
@@ -3697,13 +3854,13 @@ async function executeSeasonIngestion() {
     syncErrorMsg = isStandaloneMode ? 'Running in offline/file mode.' : 'Browser appears offline.';
   }
 
-  // 4. Automatically switch global season & year to the ingested season
-  selectedSeason = sea;
-  selectedYear = yr;
+  // 4. Automatically switch global season & year to the latest ingested season
+  selectedSeason = targetDisplaySeason;
+  selectedYear = targetDisplayYear;
   const globalSeasonSel = document.getElementById('global-filter-season');
   const globalYearSel = document.getElementById('global-filter-year');
-  if (globalSeasonSel) globalSeasonSel.value = sea;
-  if (globalYearSel) globalYearSel.value = yr;
+  if (globalSeasonSel) globalSeasonSel.value = targetDisplaySeason;
+  if (globalYearSel) globalYearSel.value = targetDisplayYear;
   updateGlobalBanner();
 
   // 5. Instantly reflect across the entire portal!
@@ -3722,7 +3879,7 @@ async function executeSeasonIngestion() {
   if (syncErrorMsg) {
     showToast(`⚠️ Local only: ${syncErrorMsg}`, 'error');
   } else {
-    showToast(`🎉 Synced ${serverSyncedCount} / ${recordsToIngest.length} records to Server DB for ${sea} ${yr}!`, 'success');
+    showToast(`🎉 Synced ${serverSyncedCount.toLocaleString()} / ${recordsToIngest.length.toLocaleString()} readings to Server DB (active view: ${targetDisplaySeason} ${targetDisplayYear})!`, 'success');
   }
 }
 

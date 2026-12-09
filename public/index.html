@@ -56,7 +56,7 @@
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 
   <!-- Custom Styles -->
-  <link rel="stylesheet" href="styles.css?v=121">
+  <link rel="stylesheet" href="styles.css?v=122">
 </head>
 <body class="light-theme">
   
@@ -1331,7 +1331,7 @@
             </label>
             <input type="file" id="input-season-ingest-file" class="form-control" accept=".csv, .xlsx, .xls" style="background: #0f172a; padding: 10px; border-radius: 8px; cursor: pointer;">
             <span style="font-size: 0.76rem; color: #94a3b8;">
-              Accepts standard GWD Field Books, WTTO season sheets, or the downloaded template. Automatically detects columns like <code>Well Number</code>, <code>DTGWL [mbgl]</code>, <code>DTGWL [bmp]</code>, <code>Date</code>.
+              Accepts standard GWD Field Books, single-season templates, <strong>OR full multi-year WTTO Excel matrices</strong> (e.g., <code>1997_Winter</code> … <code>2026_MidMon</code> across all sheets) and reflects all seasons at once.
             </span>
           </div>
 
@@ -1589,6 +1589,6 @@
   <!-- SheetJS CDN -->
   <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
   <!-- Main application script -->
-  <script src="app.js?v=121"></script>
+  <script src="app.js?v=122"></script>
 </body>
 </html>

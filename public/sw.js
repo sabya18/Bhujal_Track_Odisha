@@ -1,12 +1,12 @@
-const CACHE_NAME = 'bhujal-track-pwa-v121';
+const CACHE_NAME = 'bhujal-track-pwa-v122';
 
 // Critical frontend shell assets with relative paths
 const STATIC_ASSETS = [
   './',
   'index.html',
   'login.html',
-  'styles.css?v=121',
-  'app.js?v=121',
+  'styles.css?v=122',
+  'app.js?v=122',
   'manifest.json',
   'wells_initial.js',
   'icon-512.png',
