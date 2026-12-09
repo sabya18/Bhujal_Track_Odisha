@@ -3860,7 +3860,15 @@ async function executeSeasonIngestion() {
   const globalSeasonSel = document.getElementById('global-filter-season');
   const globalYearSel = document.getElementById('global-filter-year');
   if (globalSeasonSel) globalSeasonSel.value = targetDisplaySeason;
-  if (globalYearSel) globalYearSel.value = targetDisplayYear;
+  if (globalYearSel) {
+    if (!Array.from(globalYearSel.options).some(opt => opt.value === String(targetDisplayYear))) {
+      const opt = document.createElement('option');
+      opt.value = String(targetDisplayYear);
+      opt.textContent = `Year: ${targetDisplayYear}`;
+      globalYearSel.insertBefore(opt, globalYearSel.firstChild);
+    }
+    globalYearSel.value = String(targetDisplayYear);
+  }
   updateGlobalBanner();
 
   // 5. Instantly reflect across the entire portal!
@@ -6780,9 +6788,41 @@ function renderTrendsView() {
   let titleStr = '';
   let subStr = '';
 
-  const years = [2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023, 2024, 2025, 2026];
   const seasons = ['Winter', 'PreMon', 'MidMon', 'PostMon'];
   const seasonMap = { 'Winter': 'Winter', 'PreMon': 'Pre-Monsoon', 'MidMon': 'Mid-Monsoon', 'PostMon': 'Post-Monsoon' };
+
+  // Dynamically determine the latest (year, season) available in visitsHistory or wellsData
+  // so 2026_PostMon, 2027_Winter, and all subsequent seasons appear automatically once ingested.
+  let maxRank = 2026 * 10 + 1; // baseline: 2026_PreMon
+  const considerKey = (k) => {
+    const parsed = parseWTTOSeasonColumnName(k);
+    if (parsed && parsed.sortRank > maxRank) {
+      maxRank = parsed.sortRank;
+    }
+  };
+  Object.values(visitsHistory || {}).forEach(wellHist => {
+    if (wellHist && typeof wellHist === 'object') {
+      Object.keys(wellHist).forEach(considerKey);
+    }
+  });
+  (wellsData || []).forEach(w => {
+    if (w.history && typeof w.history === 'object') {
+      Object.keys(w.history).forEach(considerKey);
+    }
+  });
+
+  const maxYear = Math.floor(maxRank / 10);
+  const years = [];
+  for (let y = 2016; y <= maxYear; y++) years.push(y);
+
+  const trendPeriods = [];
+  years.forEach(y => {
+    seasons.forEach((s, idx) => {
+      if (y * 10 + idx <= maxRank) {
+        trendPeriods.push({ y, s, key: `${y}_${s}`, sFull: seasonMap[s] || 'Pre-Monsoon' });
+      }
+    });
+  });
 
   // Precompute block & district average maps across active wells
   const scopedWells = getScopedWellsData().filter(isActiveWell);
@@ -6792,28 +6832,23 @@ function renderTrendsView() {
   scopedWells.forEach(w => {
     const bKey = normalizeGeoJSONBlock(w.block);
     const dKey = normalizeGeoJSONDistrict(getDistrictFromWell(w));
-    years.forEach(y => {
-      seasons.forEach(s => {
-        if (y === 2026 && (s === 'MidMon' || s === 'PostMon')) return;
-        const key = `${y}_${s}`;
-        const sFull = seasonMap[s] || 'Pre-Monsoon';
-        const seasonal = getWellDataForSeason(w, sFull, y, visitsHistory);
-        const v = seasonal.dtgwl_mbgl;
-        if (v !== null && v !== undefined && !isNaN(v)) {
-          if (bKey) {
-            if (!blockAvgMap[bKey]) blockAvgMap[bKey] = {};
-            if (!blockAvgMap[bKey][key]) blockAvgMap[bKey][key] = { sum: 0, cnt: 0 };
-            blockAvgMap[bKey][key].sum += v;
-            blockAvgMap[bKey][key].cnt++;
-          }
-          if (dKey) {
-            if (!distAvgMap[dKey]) distAvgMap[dKey] = {};
-            if (!distAvgMap[dKey][key]) distAvgMap[dKey][key] = { sum: 0, cnt: 0 };
-            distAvgMap[dKey][key].sum += v;
-            distAvgMap[dKey][key].cnt++;
-          }
+    trendPeriods.forEach(({ y, key, sFull }) => {
+      const seasonal = getWellDataForSeason(w, sFull, y, visitsHistory);
+      const v = seasonal.dtgwl_mbgl;
+      if (v !== null && v !== undefined && !isNaN(v)) {
+        if (bKey) {
+          if (!blockAvgMap[bKey]) blockAvgMap[bKey] = {};
+          if (!blockAvgMap[bKey][key]) blockAvgMap[bKey][key] = { sum: 0, cnt: 0 };
+          blockAvgMap[bKey][key].sum += v;
+          blockAvgMap[bKey][key].cnt++;
         }
-      });
+        if (dKey) {
+          if (!distAvgMap[dKey]) distAvgMap[dKey] = {};
+          if (!distAvgMap[dKey][key]) distAvgMap[dKey][key] = { sum: 0, cnt: 0 };
+          distAvgMap[dKey][key].sum += v;
+          distAvgMap[dKey][key].cnt++;
+        }
+      }
     });
   });
 
@@ -6846,37 +6881,32 @@ function renderTrendsView() {
     document.getElementById('trends-well-aquifer').textContent = well.well_type || 'DW';
 
     // Collect historical time-series
-    years.forEach(y => {
-      seasons.forEach(s => {
-        if (y === 2026 && (s === 'MidMon' || s === 'PostMon')) return;
-        const key = `${y}_${s}`;
-        labels.push(key);
-        const sFull = seasonMap[s] || 'Pre-Monsoon';
-        const seasonal = getWellDataForSeason(well, sFull, y, visitsHistory);
-        let val = seasonal.dtgwl_mbgl;
+    trendPeriods.forEach(({ y, key, sFull }) => {
+      labels.push(key);
+      const seasonal = getWellDataForSeason(well, sFull, y, visitsHistory);
+      let val = seasonal.dtgwl_mbgl;
 
-        if (val === null && historicalTrends) {
-          const normBlk = normalizeBlockName(well.block);
-          const blockTrend = historicalTrends?.blocks?.[normBlk] || historicalTrends?.blocks?.[well.block];
-          if (blockTrend) {
-            const item = blockTrend.find(t => t.season === key);
-            if (item && item.value !== undefined) val = item.value;
-          }
+      if (val === null && historicalTrends) {
+        const normBlk = normalizeBlockName(well.block);
+        const blockTrend = historicalTrends?.blocks?.[normBlk] || historicalTrends?.blocks?.[well.block];
+        if (blockTrend) {
+          const item = blockTrend.find(t => t.season === key);
+          if (item && item.value !== undefined) val = item.value;
         }
-        if (val === null) {
-          const normBlk = normalizeGeoJSONBlock(well.block);
-          if (normBlk && blockAvgMap[normBlk]?.[key]?.cnt > 0) {
-            val = Number((blockAvgMap[normBlk][key].sum / blockAvgMap[normBlk][key].cnt).toFixed(2));
-          }
+      }
+      if (val === null) {
+        const normBlk = normalizeGeoJSONBlock(well.block);
+        if (normBlk && blockAvgMap[normBlk]?.[key]?.cnt > 0) {
+          val = Number((blockAvgMap[normBlk][key].sum / blockAvgMap[normBlk][key].cnt).toFixed(2));
         }
-        if (val === null) {
-          const normDist = normalizeGeoJSONDistrict(getDistrictFromWell(well));
-          if (normDist && distAvgMap[normDist]?.[key]?.cnt > 0) {
-            val = Number((distAvgMap[normDist][key].sum / distAvgMap[normDist][key].cnt).toFixed(2));
-          }
+      }
+      if (val === null) {
+        const normDist = normalizeGeoJSONDistrict(getDistrictFromWell(well));
+        if (normDist && distAvgMap[normDist]?.[key]?.cnt > 0) {
+          val = Number((distAvgMap[normDist][key].sum / distAvgMap[normDist][key].cnt).toFixed(2));
         }
-        values.push(val);
-      });
+      }
+      values.push(val);
     });
 
     titleStr = `Water Level Depth Trend - ${well.well_number}`;
@@ -6902,34 +6932,29 @@ function renderTrendsView() {
     const normBlkTarget = normalizeGeoJSONBlock(targetBlk);
     const normDistTarget = normalizeGeoJSONDistrict(targetDist);
     const blockWells = scopedWells.filter(w => (w.block === targetBlk || normalizeGeoJSONBlock(w.block) === normBlkTarget));
-    years.forEach(y => {
-      seasons.forEach(s => {
-        if (y === 2026 && (s === 'MidMon' || s === 'PostMon')) return;
-        const key = `${y}_${s}`;
-        labels.push(key);
-        const sFull = seasonMap[s] || 'Pre-Monsoon';
-        let sum = 0, cnt = 0;
-        blockWells.forEach(w => {
-          const seasonal = getWellDataForSeason(w, sFull, y, visitsHistory);
-          let v = seasonal.dtgwl_mbgl;
-          if (v === null && historicalTrends) {
-            const normBlk = normalizeBlockName(w.block);
-            const blockTrend = historicalTrends?.blocks?.[normBlk] || historicalTrends?.blocks?.[w.block];
-            if (blockTrend) {
-              const item = blockTrend.find(t => t.season === key);
-              if (item && item.value !== undefined) v = item.value;
-            }
+    trendPeriods.forEach(({ y, key, sFull }) => {
+      labels.push(key);
+      let sum = 0, cnt = 0;
+      blockWells.forEach(w => {
+        const seasonal = getWellDataForSeason(w, sFull, y, visitsHistory);
+        let v = seasonal.dtgwl_mbgl;
+        if (v === null && historicalTrends) {
+          const normBlk = normalizeBlockName(w.block);
+          const blockTrend = historicalTrends?.blocks?.[normBlk] || historicalTrends?.blocks?.[w.block];
+          if (blockTrend) {
+            const item = blockTrend.find(t => t.season === key);
+            if (item && item.value !== undefined) v = item.value;
           }
-          if (v !== null && v !== undefined && !isNaN(v)) {
-            sum += v; cnt++;
-          }
-        });
-        let val = cnt > 0 ? Number((sum / cnt).toFixed(2)) : null;
-        if (val === null && normDistTarget && distAvgMap[normDistTarget]?.[key]?.cnt > 0) {
-          val = Number((distAvgMap[normDistTarget][key].sum / distAvgMap[normDistTarget][key].cnt).toFixed(2));
         }
-        values.push(val);
+        if (v !== null && v !== undefined && !isNaN(v)) {
+          sum += v; cnt++;
+        }
       });
+      let val = cnt > 0 ? Number((sum / cnt).toFixed(2)) : null;
+      if (val === null && normDistTarget && distAvgMap[normDistTarget]?.[key]?.cnt > 0) {
+        val = Number((distAvgMap[normDistTarget][key].sum / distAvgMap[normDistTarget][key].cnt).toFixed(2));
+      }
+      values.push(val);
     });
 
     titleStr = `Block Average Water Level Trend - ${targetBlk}`;
@@ -6949,30 +6974,25 @@ function renderTrendsView() {
 
     const normDistTarget = normalizeGeoJSONDistrict(targetDist);
     const distWells = scopedWells.filter(w => (targetDist === 'ALL' || normalizeGeoJSONDistrict(getDistrictFromWell(w)) === normDistTarget));
-    years.forEach(y => {
-      seasons.forEach(s => {
-        if (y === 2026 && (s === 'MidMon' || s === 'PostMon')) return;
-        const key = `${y}_${s}`;
-        labels.push(key);
-        const sFull = seasonMap[s] || 'Pre-Monsoon';
-        let sum = 0, cnt = 0;
-        distWells.forEach(w => {
-          const seasonal = getWellDataForSeason(w, sFull, y, visitsHistory);
-          let v = seasonal.dtgwl_mbgl;
-          if (v === null && historicalTrends) {
-            const normBlk = normalizeBlockName(w.block);
-            const blockTrend = historicalTrends?.blocks?.[normBlk] || historicalTrends?.blocks?.[w.block];
-            if (blockTrend) {
-              const item = blockTrend.find(t => t.season === key);
-              if (item && item.value !== undefined) v = item.value;
-            }
+    trendPeriods.forEach(({ y, key, sFull }) => {
+      labels.push(key);
+      let sum = 0, cnt = 0;
+      distWells.forEach(w => {
+        const seasonal = getWellDataForSeason(w, sFull, y, visitsHistory);
+        let v = seasonal.dtgwl_mbgl;
+        if (v === null && historicalTrends) {
+          const normBlk = normalizeBlockName(w.block);
+          const blockTrend = historicalTrends?.blocks?.[normBlk] || historicalTrends?.blocks?.[w.block];
+          if (blockTrend) {
+            const item = blockTrend.find(t => t.season === key);
+            if (item && item.value !== undefined) v = item.value;
           }
-          if (v !== null && v !== undefined && !isNaN(v)) {
-            sum += v; cnt++;
-          }
-        });
-        values.push(cnt > 0 ? Number((sum / cnt).toFixed(2)) : null);
+        }
+        if (v !== null && v !== undefined && !isNaN(v)) {
+          sum += v; cnt++;
+        }
       });
+      values.push(cnt > 0 ? Number((sum / cnt).toFixed(2)) : null);
     });
 
     titleStr = `District Average Water Level Trend - ${distName}`;
